@@ -725,6 +725,11 @@ final class ThreadListViewController: UIViewController {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.endRefreshingFromTop()
+                // WAF 验证码拦截:弹 WebView 人工校验,通过后自动重试本页
+                if error.isCaptchaRequired {
+                    self.presentCaptcha { [weak self] in self?.reloadFirstPage(forceRefresh: true, fromPullToRefresh: fromPullToRefresh) }
+                    return
+                }
                 let message = error.singleLineMessage
                 if self.threads.isEmpty {
                     // 首次加载失败:整页错误占位已完整展示消息,不再重复弹 Toast
@@ -758,6 +763,11 @@ final class ThreadListViewController: UIViewController {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
+                // WAF 验证码拦截:弹 WebView 人工校验,通过后自动重试下一页
+                if error.isCaptchaRequired {
+                    self.presentCaptcha { [weak self] in self?.loadNextPage() }
+                    return
+                }
                 let message = error.singleLineMessage
                 // 接口报错:Toast 提示错误消息(已加载内容保留)
                 Toast.show(message, in: self.view)
@@ -765,6 +775,11 @@ final class ThreadListViewController: UIViewController {
                 self.applySnapshot(animating: false)
             }
         }
+    }
+
+    /// WAF 验证码:弹 WebView 人工校验,通过后执行 retry(通常为重载本页)
+    private func presentCaptcha(retry: @escaping () -> Void) {
+        CaptchaFlow.present(url: AppSettings.effectiveBaseURL.appending(path: "forum.php"), from: self, onRetry: retry)
     }
 
     /// 黑名单 + 屏蔽词过滤(模型组装层,对齐 S1-Next Threads.getFilterThread)

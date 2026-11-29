@@ -8,6 +8,12 @@ extension Error {
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
     }
+
+    /// WAF 滑动验证码拦截,需 WebView 人工校验后重试
+    var isCaptchaRequired: Bool {
+        if case .captchaRequired = self as? APIError { return true }
+        return false
+    }
 }
 
 enum APIError: Error, LocalizedError, Sendable {
@@ -16,6 +22,8 @@ enum APIError: Error, LocalizedError, Sendable {
     /// `Message.messageval` 非成功后缀,取 messagestr
     case actionFailed(String)
     case needLogin
+    /// WAF 滑动验证码拦截(阿里云 ESA):需 WebView 人工校验,通过后携带放行 cookie 重试
+    case captchaRequired
     case authenticityTokenMissing
     case invalidResponse
     case decoding(String)
@@ -29,6 +37,8 @@ enum APIError: Error, LocalizedError, Sendable {
             return message
         case .needLogin:
             return "请先登录"
+        case .captchaRequired:
+            return "需要人机验证"
         case .authenticityTokenMissing:
             return "会话校验失败,请重新进入页面"
         case .invalidResponse:

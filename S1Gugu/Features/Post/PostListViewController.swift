@@ -496,6 +496,11 @@ final class PostListViewController: UIViewController {
                     return
                 }
                 self.isLoading = false
+                // WAF 验证码拦截:弹 WebView 人工校验,通过后自动重载本页
+                if error.isCaptchaRequired {
+                    self.presentCaptcha { [weak self] in self?.loadPage(page, anchorPid: anchorPid, replace: replace) }
+                    return
+                }
                 let message = error.singleLineMessage
                 if self.posts.isEmpty {
                     self.renderError(error, page: page)
@@ -624,6 +629,11 @@ final class PostListViewController: UIViewController {
         title = "\(threadTitle)(\(currentPage)/\(pageCount))"
         navigationItem.rightBarButtonItem?.menu = makeMenu()
         refreshPagerBar()
+    }
+
+    /// WAF 验证码:弹 WebView 人工校验,通过后执行 retry(通常为重载本页)
+    private func presentCaptcha(retry: @escaping () -> Void) {
+        CaptchaFlow.present(url: AppSettings.effectiveBaseURL.appending(path: "forum.php"), from: self, onRetry: retry)
     }
 
     private func renderError(_ error: Error, page: Int) {

@@ -85,7 +85,13 @@ final class S1APIClient: Sendable {
             let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
             guard (200..<300).contains(http.statusCode) else {
+                if Self.isWafChallenge(data, headers: http.allHeaderFields) {
+                    throw APIError.captchaRequired
+                }
                 throw APIError.server("HTTP \(http.statusCode)")
+            }
+            if Self.isWafChallenge(data, headers: http.allHeaderFields) {
+                throw APIError.captchaRequired
             }
             return data
         } catch let error as APIError {
@@ -95,6 +101,27 @@ final class S1APIClient: Sendable {
         } catch {
             throw APIError.invalidResponse
         }
+    }
+
+    // MARK: - WAF 验证码识别
+
+    /// 阿里云 ESA WAF 滑动验证码挑战页特征(匹配时统一转小写)。
+    /// 命中时响应体是 12KB 左右的验证 JS 页(HTTP 仍为 200),不是业务数据;
+    /// 需 WebView 加载原 URL 让用户人工滑过验证,WAF 下发放行 cookie 后重试。
+    private static let wafMarkers = ["aliyuncaptcha", "waf_nc", "denied by http_security_level"]
+
+    /// 判定响应是否为 WAF 验证码挑战页(体量小,只扫描前 32KB)
+    static func isWafChallenge(_ data: Data, headers: [AnyHashable: Any]) -> Bool {
+        if let server = headers["X-Tengine-Error"] as? String, server.contains("http_security_level") {
+            return true
+        }
+        guard data.count > 0, data.count < 128 * 1024 else { return false }
+        // 业务响应不会同时含这些标记;只看前 32KB 足够(标记都在页首脚本/头注释)。
+        // 大小写不敏感:页面里同时存在 aliyunCaptcha / initAliyunCaptcha 等变体写法
+        let head = data.prefix(32 * 1024)
+        guard let text = String(data: head, encoding: .utf8) else { return false }
+        let lowered = text.lowercased()
+        return wafMarkers.contains { lowered.contains($0) }
     }
 
     // MARK: - Private
@@ -140,12 +167,22 @@ final class S1APIClient: Sendable {
                 throw APIError.invalidResponse
             }
             guard (200..<300).contains(http.statusCode) else {
-                // 非 2xx 一律留痕:状态码 + 响应体落盘,便于排查 5xx / WAF 拦截
+                // 非 2xx 也可能是 WAF 验证码拦截(留痕后走统一验证码流程)
+                if Self.isWafChallenge(data, headers: http.allHeaderFields) {
+                    NetworkLog.net.error("\(method, privacy: .public) \(url.absoluteString, privacy: .public) HTTP \(http.statusCode, privacy: .public) WAF 验证码拦截")
+                    throw APIError.captchaRequired
+                }
+                // 其余非 2xx 一律留痕:状态码 + 响应体落盘,便于排查 5xx
                 let dump = FileManager.default.temporaryDirectory
                     .appendingPathComponent("s1gugu_http_\(http.statusCode)_\(Int(Date().timeIntervalSince1970)).html")
                 try? data.write(to: dump)
                 NetworkLog.net.error("HTTP \(http.statusCode, privacy: .public) \(method, privacy: .public) \(url.absoluteString, privacy: .public) 原文已存 \(dump.path, privacy: .public)")
                 throw APIError.server("HTTP \(http.statusCode)")
+            }
+            // WAF 挑战页伪装成 HTTP 200,体特征识别后走验证码流程
+            if Self.isWafChallenge(data, headers: http.allHeaderFields) {
+                NetworkLog.net.error("\(method, privacy: .public) \(url.absoluteString, privacy: .public) WAF 验证码拦截(200 伪装)")
+                throw APIError.captchaRequired
             }
             NetworkLog.net.debug("HTTP \(http.statusCode, privacy: .public) \(url.absoluteString, privacy: .public) \(data.count, privacy: .public) bytes")
             return data

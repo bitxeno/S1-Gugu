@@ -139,6 +139,15 @@ final class ForumGroupsViewController: UIViewController {
                 await self.renderWithFavorites(sections)
             } catch {
                 guard !Task.isCancelled else { return }
+                // WAF 验证码拦截:弹 WebView 人工校验,通过后自动重试
+                if error.isCaptchaRequired {
+                    CaptchaFlow.present(
+                        url: AppSettings.effectiveBaseURL.appending(path: "forum.php"),
+                        from: self,
+                        onRetry: { [weak self] in self?.fetch(showSpinner: showSpinner) }
+                    )
+                    return
+                }
                 // 缓存已渲染:保留内容,Toast 提示错误;无内容才弹错误页
                 if dataSource.snapshot().numberOfItems == 0 {
                     self.renderError(error)
