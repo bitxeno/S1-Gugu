@@ -99,13 +99,13 @@ final class UserThreadsViewController: UIViewController {
                     self.placeholder.state = .error(
                         icon: "wifi.exclamationmark",
                         title: "加载失败",
-                        message: (error as? LocalizedError)?.errorDescription ?? "该内容可能需要对方开放访问权限",
+                        message: error.singleLineMessage,
                         retry: { [weak self] in self?.loadNextPage() }
                     )
                     self.placeholder.isHidden = false
                 } else {
                     self.canLoadMore = false
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "加载失败", in: self.view)
+                    Toast.show(error.singleLineMessage, in: self.view)
                 }
             }
         }

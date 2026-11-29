@@ -496,16 +496,17 @@ final class PostListViewController: UIViewController {
                     return
                 }
                 self.isLoading = false
+                let message = error.singleLineMessage
                 if self.posts.isEmpty {
                     self.renderError(error, page: page)
                 } else {
                     // 目标页加载失败但仍保留着上一页内容(典型:胶囊跳页回第一页时服务端 503)。
                     // 必须收起整页 loading,否则会一直停在「正在加载帖子」——既看不到内容也没有报错。
-                    let reason = (error as? LocalizedError)?.errorDescription ?? "加载失败"
-                    self.footerError = reason
+                    self.footerError = message
                     self.applySnapshot()
                     self.placeholder.isHidden = true
-                    Toast.show("第 \(page) 页加载失败:\(reason)", in: self.view)
+                    // 接口报错:Toast 提示错误消息(已显示内容保留)
+                    Toast.show("第 \(page) 页加载失败:\(message)", in: self.view)
                 }
             }
         }
@@ -631,7 +632,7 @@ final class PostListViewController: UIViewController {
         placeholder.state = .error(
             icon: "wifi.exclamationmark",
             title: "帖子加载失败",
-            message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+            message: error.singleLineMessage,
             retry: { [weak self] in
                 self?.loadPage(PostPagerState.normalizedPage(page), replace: true)
             }
@@ -659,7 +660,7 @@ final class PostListViewController: UIViewController {
                 Toast.show("投票成功", in: self.view ?? UIView())
                 self.loadPage(self.currentPage, replace: true)
             } catch {
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "投票失败", in: self.view ?? UIView())
+                Toast.show(error.singleLineMessage, in: self.view ?? UIView())
             }
         }
     }
@@ -676,7 +677,7 @@ final class PostListViewController: UIViewController {
                     }
                     Toast.show("备份完成,可在「我的 - 帖子备份」离线阅读", in: self.view ?? UIView())
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "备份失败", in: self.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: self.view ?? UIView())
                 }
             }
         })
@@ -763,7 +764,7 @@ final class PostListViewController: UIViewController {
                     try await DiscuzAPI.shared.addFavorite(tid: self.threadId, description: alert.textFields?.first?.text ?? "")
                     Toast.show("已收藏", in: self.view ?? UIView())
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "收藏失败", in: self.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: self.view ?? UIView())
                 }
             }
         })

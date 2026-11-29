@@ -119,7 +119,7 @@ final class SearchViewController: UIViewController {
                 self.placeholder.state = .error(
                     icon: "wifi.exclamationmark",
                     title: "搜索失败",
-                    message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                    message: error.singleLineMessage,
                     retry: { [weak self] in self?.performSearch() }
                 )
                 self.placeholder.isHidden = false
@@ -148,7 +148,7 @@ final class SearchViewController: UIViewController {
                 self.tableView.reloadData()
             } catch {
                 self.isLoading = false
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "加载失败", in: self.view)
+                Toast.show(error.singleLineMessage, in: self.view)
             }
         }
     }

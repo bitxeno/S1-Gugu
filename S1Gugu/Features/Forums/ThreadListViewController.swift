@@ -289,6 +289,12 @@ final class ThreadListViewController: UIViewController {
     private let placeholder = StatefulPlaceholderView()
     /// 导航栏正下方的细条加载指示:仅用于「有缓存时重新进入的后台自动刷新」
     private let loadingBar = LoadingBar()
+    /// 列表顶部 header 的缓存时间文案:展示当前列表数据的更新时间,由 supplementaryViewProvider 渲染
+    private var cacheAgeText: String?
+    /// 当前屏上显示缓存时间的 header 标签(供文案变化时就地更新)
+    private weak var cacheAgeLabel: UILabel?
+    /// 缓存时间 header 的 elementKind
+    private static let cacheAgeHeaderKind = "cacheAgeHeader"
 
     private var threads: [Thread] = []
     private var page = 0
@@ -427,15 +433,26 @@ final class ThreadListViewController: UIViewController {
         listConfig.showsSeparators = true
         // list section 默认自绘系统背景,必须显式指定,否则盖住页面米白
         listConfig.backgroundColor = Theme.background
-        let layout = UICollectionViewCompositionalLayout { sectionIndex, environment in
+        let layout = UICollectionViewCompositionalLayout { [weak self] sectionIndex, environment in
             let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: environment)
+            // 列表只有一个 section,去掉 insetGrouped 默认约 35pt 的组顶留白,
+            // 让首行贴近导航栏;header(缓存时间)高度自定
+            section.contentInsets.top = 0
+            // 缓存时间 header:绝对高度,无文案时为零高度(不可见)
+            let headerSize = NSCollectionLayoutSize(
+                widthDimension: .fractionalWidth(1.0),
+                heightDimension: .absolute((self?.cacheAgeText != nil) ? 28 : 0)
+            )
+            let header = NSCollectionLayoutBoundarySupplementaryItem(
+                layoutSize: headerSize,
+                elementKind: Self.cacheAgeHeaderKind,
+                alignment: .top
+            )
+            section.boundarySupplementaryItems = [header]
             // insetGrouped 的 section 横向 inset 会与 cell 的 16pt 内容边距叠加,
             // 归零后左右回到系统标准的 16pt 内容边距。
             section.contentInsets.leading = 0
             section.contentInsets.trailing = 0
-            // 列表只有一个 section,去掉 insetGrouped 默认约 35pt 的组顶留白,
-            // 让首行贴近导航栏;底部留白保留
-            section.contentInsets.top = 0
             return section
         }
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: layout)
@@ -464,6 +481,27 @@ final class ThreadListViewController: UIViewController {
             }
         }
 
+        let headerRegistration = UICollectionView.SupplementaryRegistration<UICollectionViewListCell>(
+            elementKind: Self.cacheAgeHeaderKind
+        ) { [weak self] header, _, _ in
+            let label = UILabel()
+            label.font = .preferredFont(forTextStyle: .footnote)
+            label.textColor = Theme.tertiaryLabel
+            label.textAlignment = .center
+            label.adjustsFontForContentSizeCategory = true
+            label.numberOfLines = 1
+            label.text = self?.cacheAgeText
+            label.translatesAutoresizingMaskIntoConstraints = false
+            header.contentView.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.centerXAnchor.constraint(equalTo: header.contentView.centerXAnchor),
+                label.centerYAnchor.constraint(equalTo: header.contentView.centerYAnchor),
+                label.leadingAnchor.constraint(greaterThanOrEqualTo: header.contentView.layoutMarginsGuide.leadingAnchor),
+                label.trailingAnchor.constraint(lessThanOrEqualTo: header.contentView.layoutMarginsGuide.trailingAnchor),
+            ])
+            self?.cacheAgeLabel = label
+        }
+
         dataSource = UICollectionViewDiffableDataSource<Int, ListItem>(collectionView: collectionView) { collectionView, indexPath, item in
             switch item {
             case let .thread(thread):
@@ -471,6 +509,10 @@ final class ThreadListViewController: UIViewController {
             case .footer:
                 return collectionView.dequeueConfiguredReusableCell(using: footerRegistration, for: indexPath, item: item)
             }
+        }
+        dataSource.supplementaryViewProvider = { [weak self] collectionView, kind, indexPath in
+            guard kind == Self.cacheAgeHeaderKind else { return nil }
+            return collectionView.dequeueConfiguredReusableSupplementary(using: headerRegistration, for: indexPath)
         }
 
         view.addSubview(collectionView)
@@ -537,6 +579,31 @@ final class ThreadListViewController: UIViewController {
             make.top.equalTo(view.safeAreaLayoutGuide.snp.top)
             make.leading.trailing.equalToSuperview()
             make.height.equalTo(LoadingBar.preferredHeight)
+        }
+    }
+
+    /// 更新缓存时间提示:仅在以缓存渲染时显示「列表缓存:X 前」,传 nil 隐藏。
+    /// header 高度在 layout 里按 cacheAgeText 有无取 0/28,文案有无变化时需失效布局重建 header。
+    private func updateCacheAgeLabel(timestamp: Int?) {
+        let hadText = (cacheAgeText != nil)
+        guard let timestamp else {
+            cacheAgeText = nil
+            refreshCacheAgeHeader()
+            if hadText { collectionView.collectionViewLayout.invalidateLayout() }
+            return
+        }
+        cacheAgeText = "列表缓存:\(ResponseCacheService.ageText(timestamp))"
+        refreshCacheAgeHeader()
+        if hadText == false {
+            collectionView.collectionViewLayout.invalidateLayout()
+        }
+    }
+
+    /// 就地更新屏上 header 文案;header 尚不存在(首次 apply 前)则交给 snapshot 渲染
+    private func refreshCacheAgeHeader() {
+        if let label = cacheAgeLabel {
+            label.text = cacheAgeText
+            label.isHidden = (cacheAgeText == nil)
         }
     }
 
@@ -620,6 +687,9 @@ final class ThreadListViewController: UIViewController {
                 self.canLoadMore = !cachedResult.threads.isEmpty
                 self.applySnapshot(animating: false)
                 self.placeholder.isHidden = !self.threads.isEmpty
+                // 顶部提示当前列表的缓存时间
+                let cacheTime = await ResponseCacheService.timestamp(forKey: cacheKey)
+                self.updateCacheAgeLabel(timestamp: cacheTime)
                 // 缓存已上屏但仍在后台刷新:用导航栏下方细条提示,不打断阅读位置。
                 // 回前台/下拉刷新那条路径已有系统菊花,不重复显示细条
                 if !fromPullToRefresh {
@@ -648,21 +718,21 @@ final class ThreadListViewController: UIViewController {
                 if self.threads.isEmpty {
                     self.placeholder.state = .empty(icon: "tray", title: "暂无主题", message: "这个版块还没有主题")
                 }
+                // 网络刷新成功:数据已是最新的,隐藏缓存时间提示
+                self.updateCacheAgeLabel(timestamp: nil)
                 self.endRefreshingFromTop()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.endRefreshingFromTop()
-                // 已有缓存内容:静默降级为 footer 提示,不清屏
-                if !self.threads.isEmpty {
-                    self.footerError = (error as? LocalizedError)?.errorDescription ?? "加载失败"
-                    self.applySnapshot(animating: false)
-                    return
-                }
+                let message = error.singleLineMessage
                 if self.threads.isEmpty {
+                    // 首次加载失败:整页错误占位已完整展示消息,不再重复弹 Toast
                     self.renderError(error)
                 } else {
-                    self.footerError = (error as? LocalizedError)?.errorDescription ?? "加载失败"
+                    // 已有缓存/数据:接口报错时 Toast 提示,内容保留不清屏
+                    Toast.show(message, in: self.view)
+                    self.footerError = message
                     self.applySnapshot(animating: false)
                 }
             }
@@ -688,7 +758,10 @@ final class ThreadListViewController: UIViewController {
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
-                self.footerError = (error as? LocalizedError)?.errorDescription ?? "加载失败"
+                let message = error.singleLineMessage
+                // 接口报错:Toast 提示错误消息(已加载内容保留)
+                Toast.show(message, in: self.view)
+                self.footerError = message
                 self.applySnapshot(animating: false)
             }
         }
@@ -731,7 +804,7 @@ final class ThreadListViewController: UIViewController {
         placeholder.state = .error(
             icon: "wifi.exclamationmark",
             title: "主题加载失败",
-            message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+            message: error.singleLineMessage,
             retry: { [weak self] in self?.reloadFirstPage() }
         )
     }

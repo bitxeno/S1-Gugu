@@ -139,9 +139,11 @@ final class ForumGroupsViewController: UIViewController {
                 await self.renderWithFavorites(sections)
             } catch {
                 guard !Task.isCancelled else { return }
-                // 缓存已渲染:静默保留,不弹错误页
+                // 缓存已渲染:保留内容,Toast 提示错误;无内容才弹错误页
                 if dataSource.snapshot().numberOfItems == 0 {
                     self.renderError(error)
+                } else {
+                    Toast.show(error.singleLineMessage, in: self.view)
                 }
             }
         }
@@ -208,7 +210,7 @@ final class ForumGroupsViewController: UIViewController {
         placeholder.state = .error(
             icon: "wifi.exclamationmark",
             title: "版块加载失败",
-            message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+            message: error.singleLineMessage,
             retry: { [weak self] in self?.fetch() }
         )
     }

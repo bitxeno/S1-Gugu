@@ -432,7 +432,7 @@ enum ReportFlow {
                     )
                     Toast.show("已提交举报", in: viewController.view ?? UIView())
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "举报失败", in: viewController.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: viewController.view ?? UIView())
                 }
             }
         })

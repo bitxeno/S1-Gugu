@@ -155,10 +155,10 @@ final class MeViewController: UIViewController {
                     let result = try await DiscuzAPI.shared.appSign(uid: SessionStore.shared.state.uid ?? 0, sid: sid)
                     Toast.show(result.message, in: self.view ?? UIView())
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "签到失败", in: self.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: self.view ?? UIView())
                 }
             } catch {
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "签到失败", in: self.view ?? UIView())
+                Toast.show(error.singleLineMessage, in: self.view ?? UIView())
             }
         }
     }
@@ -170,7 +170,7 @@ final class MeViewController: UIViewController {
                 try await AccountService.shared.switchTo(name: name)
                 Toast.show("已切换到 \(name)", in: self.view ?? UIView())
             } catch {
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "切换失败", in: self.view ?? UIView())
+                Toast.show(error.singleLineMessage, in: self.view ?? UIView())
             }
         }
     }

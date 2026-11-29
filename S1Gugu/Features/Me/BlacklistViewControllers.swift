@@ -120,7 +120,7 @@ final class BlacklistViewController: UIViewController {
                 }
             } catch {
                 progress.dismiss(animated: true)
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "导入失败", in: self.view)
+                Toast.show(error.singleLineMessage, in: self.view)
             }
         }
     }

@@ -228,7 +228,7 @@ class EditorViewController: UIViewController, UITextViewDelegate {
                 self.statusLabel.text = nil
                 let alert = UIAlertController(
                     title: "发送失败",
-                    message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                    message: error.singleLineMessage,
                     preferredStyle: .alert
                 )
                 alert.addAction(UIAlertAction(title: "好", style: .default))
@@ -413,7 +413,7 @@ class EditorViewController: UIViewController, UITextViewDelegate {
                 self.isUploading = false
                 self.photoButton.isEnabled = true
                 self.statusLabel.text = nil
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "上传失败", in: self.view)
+                Toast.show(error.singleLineMessage, in: self.view)
             }
         }
     }

@@ -167,7 +167,7 @@ final class LoginViewController: UIViewController {
                 self.isSubmitting = false
                 let alert = UIAlertController(
                     title: "登录失败",
-                    message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                    message: error.singleLineMessage,
                     preferredStyle: .alert
                 )
                 alert.addAction(UIAlertAction(title: "好", style: .default))

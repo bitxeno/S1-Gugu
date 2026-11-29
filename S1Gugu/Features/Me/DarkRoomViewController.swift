@@ -60,7 +60,7 @@ final class DarkRoomViewController: UIViewController {
                 self.placeholder.state = .error(
                     icon: "wifi.exclamationmark",
                     title: "加载失败",
-                    message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                    message: error.singleLineMessage,
                     retry: { [weak self] in self?.loadMore() }
                 )
                 self.placeholder.isHidden = false

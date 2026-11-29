@@ -138,7 +138,7 @@ final class PMListViewController: UIViewController {
         placeholder.state = .error(
             icon: "wifi.exclamationmark",
             title: "私信加载失败",
-            message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+            message: error.singleLineMessage,
             retry: { [weak self] in self?.reloadFirstPage() }
         )
     }
@@ -158,7 +158,7 @@ final class PMListViewController: UIViewController {
                     Toast.show("已发送", in: self?.view ?? UIView())
                     self?.reloadFirstPage()
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "发送失败", in: self?.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: self?.view ?? UIView())
                 }
             }
         })
@@ -302,7 +302,7 @@ final class PMThreadViewController: UIViewController {
                 }
             } catch {
                 self.isLoading = false
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "加载失败", in: self.view)
+                Toast.show(error.singleLineMessage, in: self.view)
             }
         }
     }
@@ -328,7 +328,7 @@ final class PMThreadViewController: UIViewController {
                 self.tableView.reloadData()
                 self.scrollToBottom()
             } catch {
-                Toast.show((error as? LocalizedError)?.errorDescription ?? "发送失败", in: self.view)
+                Toast.show(error.singleLineMessage, in: self.view)
                 self.inputField.text = text
             }
         }
@@ -541,7 +541,7 @@ final class NoticeViewController: UIViewController {
                 self.placeholder.state = .error(
                     icon: "wifi.exclamationmark",
                     title: "通知加载失败",
-                    message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                    message: error.singleLineMessage,
                     retry: { [weak self] in self?.reloadFirstPage() }
                 )
             }

@@ -1,5 +1,15 @@
 import Foundation
 
+extension Error {
+    /// 单行展示用的错误文案:折叠换行与连续空白(维护公告等多行消息),footer / Toast 等单行场景使用
+    var singleLineMessage: String {
+        let text = (self as? LocalizedError)?.errorDescription ?? "加载失败"
+        return text
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
 enum APIError: Error, LocalizedError, Sendable {
     /// 顶层 `error` 字段
     case server(String)

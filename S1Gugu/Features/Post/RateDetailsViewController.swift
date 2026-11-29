@@ -69,7 +69,7 @@ final class RateDetailsViewController: UIViewController {
             placeholder.state = .error(
                 icon: "wifi.exclamationmark",
                 title: "评分明细加载失败",
-                message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                message: error.singleLineMessage,
                 retry: { [weak self] in
                     guard let self else { return }
                     self.placeholder.state = .loading("加载评分明细")

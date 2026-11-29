@@ -78,7 +78,7 @@ final class ReplyViewController: EditorViewController {
             )
         } catch {
             // 表单获取失败时仍可发送(走 mobile API + 全局 formhash)
-            Toast.show((error as? LocalizedError)?.errorDescription ?? "编辑器信息获取失败", in: view)
+            Toast.show(error.singleLineMessage, in: view)
         }
     }
 
@@ -152,7 +152,7 @@ final class NewThreadViewController: EditorViewController {
                 navigationItem.titleView = makeTypeMenu(types: types, selected: chosen)
             }
         } catch {
-            Toast.show((error as? LocalizedError)?.errorDescription ?? "编辑器信息获取失败", in: view)
+            Toast.show(error.singleLineMessage, in: view)
         }
     }
 
@@ -250,7 +250,7 @@ final class EditPostViewController: EditorViewController {
             statusLabel.text = nil
             let alert = UIAlertController(
                 title: "无法编辑",
-                message: (error as? LocalizedError)?.errorDescription ?? "获取帖子内容失败",
+                message: error.singleLineMessage,
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: "好", style: .default) { [weak self] _ in

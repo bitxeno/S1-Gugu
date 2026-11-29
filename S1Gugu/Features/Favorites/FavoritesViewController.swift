@@ -214,7 +214,7 @@ final class FavoritesListViewController: UIViewController {
                     self.placeholder.state = .error(
                         icon: "wifi.exclamationmark",
                         title: "收藏加载失败",
-                        message: (error as? LocalizedError)?.errorDescription ?? "请稍后重试",
+                        message: error.singleLineMessage,
                         retry: { self.reloadFirstPage() }
                     )
                     self.placeholder.isHidden = false
@@ -269,7 +269,7 @@ extension FavoritesListViewController: UICollectionViewDelegate {
                     self.renderLoginState()
                     Toast.show("已移除收藏", in: self.view ?? UIView())
                 } catch {
-                    Toast.show((error as? LocalizedError)?.errorDescription ?? "移除失败", in: self.view ?? UIView())
+                    Toast.show(error.singleLineMessage, in: self.view ?? UIView())
                 }
             }
         }
