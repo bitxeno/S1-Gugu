@@ -15,10 +15,45 @@ final class PostListViewController: UIViewController {
         case vote(VoteInfo)
     }
 
+    /// 一次加载与「已加载页窗口」的关系
+    private enum PageLoadMode {
+        /// 重建:清空窗口只保留目标页(首次进入 / 跳页 / 刷新)
+        case replace
+        /// 向下扩展:追加窗口末页的下一页
+        case append
+        /// 向上扩展:前插窗口首页的上一页
+        case prepend
+    }
+
+    /// 目标页加载完成后的滚动落点
+    private enum PageLanding {
+        /// 保持当前视口不动(滚动触发的自动加载)
+        case keepPosition
+        /// 目标页第一条贴视口顶部
+        case top
+        /// 目标页最后一条贴视口底部
+        case bottom
+    }
+
+    /// 前插上一页时用于锁定阅读位置的视口锚点
+    private struct ViewportAnchor {
+        /// 锚点楼层的 pid
+        let pid: Int
+        /// 锚点楼层顶部距视口顶部的距离(正数表示在视口顶之下,负数表示已滚过)
+        let offsetFromTop: CGFloat
+    }
+
+    /// 距窗口顶部不足该距离时提前加载上一页,避免滚到顶才等网络
+    private static let previousPagePreloadDistance: CGFloat = 300
+    /// 距窗口底部不足该距离时提前加载下一页
+    private static let nextPagePreloadDistance: CGFloat = 300
+
     // MARK: - State
 
     private let threadId: Int
     private let threadTitle: String
+    /// 实际展示的标题(接口返回真实主题后覆盖占位标题,更新页码时沿用)
+    private var displayTitle: String
     private var forumId: Int?
     private var filterAuthorId: Int?
     private var initialPage: Int?
@@ -32,10 +67,20 @@ final class PostListViewController: UIViewController {
     private var currentVote: VoteInfo?
     private var blocksByPid: [Int: [PostBlock]] = [:]
     private var galleryImages: [PostImage] = []
+    /// 已加载页窗口(连续区间);首次加载完成前为 nil
+    private var window: PostFeedWindow?
+    /// 楼层 pid → 所属页码,用于连续滚动时反查当前可见页
+    private var pageByPid: [Int: Int] = [:]
+    /// 当前页 = 视口内最上方可见楼层所在页,驱动标题页码、翻页栏与阅读进度
     private var currentPage = 0
     private var pageCount = 1
     private var isLoading = false
+    /// 向下追加失败信息(非空时暂停自动追加以免反复重试)
     private var footerError: String?
+    /// 向上加载失败信息(非空时暂停自动前插以免反复重试)
+    private var previousError: String?
+    /// 程序主动调整滚动位置期间,暂停「按可见区域同步页码」与自动加载,避免中途误判
+    private var isAdjustingScroll = false
     private var loadTask: Task<Void, Never>?
     private var didRecordHistory = false
     private var needsBlacklistReload = false
@@ -46,6 +91,7 @@ final class PostListViewController: UIViewController {
     init(threadId: Int, threadTitle: String, jumpPage: Int? = nil, anchorPid: Int? = nil) {
         self.threadId = threadId
         self.threadTitle = threadTitle
+        self.displayTitle = threadTitle
         // 页码入口归一化:深链/剪贴板/进度恢复可能传入 0 或负数,统一收敛到 1,
         // 否则会把 page=0 发给接口,或让日志/标题显示成 0。
         self.initialPage = jumpPage.map(PostPagerState.normalizedPage)
@@ -86,7 +132,7 @@ final class PostListViewController: UIViewController {
                 self.initialPage = PostPagerState.normalizedPage(progress.page)
                 self.initialAnchorPid = progress.anchorPid
             }
-            self.loadPage(PostPagerState.normalizedPage(self.initialPage ?? 1), anchorPid: self.initialAnchorPid, replace: true)
+            self.loadPage(PostPagerState.normalizedPage(self.initialPage ?? 1), anchorPid: self.initialAnchorPid, mode: .replace, landing: .top)
         }
     }
 
@@ -95,7 +141,7 @@ final class PostListViewController: UIViewController {
         if needsBlacklistReload, !isLoading {
             needsBlacklistReload = false
             if currentPage > 0 {
-                loadPage(currentPage, replace: true)
+                loadPage(currentPage, mode: .replace)
             }
         }
     }
@@ -158,7 +204,7 @@ final class PostListViewController: UIViewController {
 
     @objc private func postDidChange() {
         guard currentPage > 0 else { return }
-        loadPage(currentPage, replace: true)
+        loadPage(currentPage, mode: .replace)
     }
 
     /// 黑名单或屏蔽词变更:当前可见就重载本页,否则等下次进入帖子时刷新
@@ -171,7 +217,7 @@ final class PostListViewController: UIViewController {
         if isLoading {
             needsBlacklistReload = true
         } else {
-            loadPage(currentPage, replace: true)
+            loadPage(currentPage, mode: .replace)
         }
     }
 
@@ -318,12 +364,10 @@ final class PostListViewController: UIViewController {
             make.bottom.equalToSuperview()
         }
         pagerBar.onPrevious = { [weak self] in
-            guard let self, let target = PostPagerState(currentPage: self.currentPage, pageCount: self.pageCount).previousTarget else { return }
-            self.jumpToPage(target)
+            self?.goToPreviousPage()
         }
         pagerBar.onNext = { [weak self] in
-            guard let self, let target = PostPagerState(currentPage: self.currentPage, pageCount: self.pageCount).nextTarget else { return }
-            self.jumpToPage(target)
+            self?.goToNextPage()
         }
         pagerBar.onProgress = { [weak self] in
             self?.presentPageJumpSheet()
@@ -384,95 +428,72 @@ final class PostListViewController: UIViewController {
 
     // MARK: - Data
 
-    private func loadPage(_ requestedPage: Int, anchorPid: Int? = nil, replace: Bool) {
+    /// 加载一页并按 mode 并入列表。
+    /// - replace:清空已加载窗口,只保留目标页(首次进入 / 跳页 / 刷新)
+    /// - append / prepend:只接受紧邻窗口末页 / 首页的页,分别向下追加、向上前插
+    private func loadPage(
+        _ requestedPage: Int,
+        anchorPid: Int? = nil,
+        mode: PageLoadMode,
+        landing: PageLanding = .keepPosition
+    ) {
         guard !isLoading else { return }
         // 兜底:页码归一化到 >= 1,避免任何调用方把 0/负数传给接口
         let page = PostPagerState.normalizedPage(requestedPage)
+        // 追加/前插只允许紧邻窗口的页,乱序或过期请求一律丢弃
+        switch mode {
+        case .replace:
+            break
+        case .append:
+            guard let window, page == window.lastPage + 1 else { return }
+        case .prepend:
+            guard let window, page == window.firstPage - 1 else { return }
+        }
         isLoading = true
-        if replace {
+        if mode == .replace {
             placeholder.state = .loading("正在加载帖子")
         }
         loadTask?.cancel()
         loadTask = Task { [weak self] in
             guard let self else { return }
             // 缓存先行(replace 时秒开,后台继续刷新)
-            if replace, let cached = await ResponseCacheService.json(
+            if mode == .replace, let cached = await ResponseCacheService.json(
                 forKey: await ResponseCacheService.postsKey(tid: self.threadId, page: page, authorId: self.filterAuthorId)
             ) {
                 let cachedResult = DiscuzAPI.parsePosts(cached)
                 guard !Task.isCancelled else { return }
-                self.forumId = cachedResult.forumId
-                let filtered = self.filterPosts(cachedResult.posts)
-                self.pageCount = max(cachedResult.pageCount, 1)
-                let (parsedBlocks, pageImages) = await self.parseBlocks(posts: filtered)
-                self.posts = filtered
-                self.blocksByPid = parsedBlocks
-                self.galleryImages = pageImages
-                self.currentVote = cachedResult.vote
-                self.currentPage = page
-                self.isLoading = true
-                self.footerError = nil
-                self.applySnapshot()
-                self.updateSideBarVisibility()
-                self.placeholder.isHidden = !self.posts.isEmpty
-                if self.posts.isEmpty {
-                    self.placeholder.state = .empty(icon: "doc.text", title: "暂无内容", message: "这个主题还没有可显示的楼层")
-                    self.placeholder.isHidden = false
-                }
-                if let anchorPid, let index = self.posts.firstIndex(where: { $0.pid == anchorPid }) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.collectionView.scrollToItem(at: IndexPath(item: 0, section: index), at: .top, animated: false)
-                    }
-                }
+                await self.mergeLoadedPage(cachedResult, page: page, anchorPid: anchorPid, mode: .replace, landing: landing)
             }
             do {
                 let result = try await DiscuzAPI.shared.posts(tid: self.threadId, page: page, authorId: self.filterAuthorId)
                 guard !Task.isCancelled else { return }
-
-                self.forumId = result.forumId
-                let filtered = self.filterPosts(result.posts)
-                self.pageCount = max(result.pageCount, 1)
-                let (parsedBlocks, pageImages) = await self.parseBlocks(posts: filtered)
-
-                guard !Task.isCancelled else { return }
-                if replace {
-                    self.posts = filtered
-                    self.blocksByPid = [:]
-                    self.galleryImages = []
-                    self.currentVote = result.vote
-                } else {
-                    // 翻页边界 API 可能重复返回上一页末楼
-                    self.posts.appendUniqued(contentsOf: filtered, by: \.pid)
-                }
-                for (pid, blocks) in parsedBlocks {
-                    self.blocksByPid[pid] = blocks
-                }
-                self.galleryImages += pageImages
-                self.currentPage = page
+                let applied = await self.mergeLoadedPage(result, page: page, anchorPid: anchorPid, mode: mode, landing: landing)
+                guard applied, !Task.isCancelled else { return }
                 self.isLoading = false
-                self.footerError = nil
                 // 跳转进入时的标题是占位(主题 #tid),用接口返回的真实标题覆盖
                 if let subject = result.thread?.subject, !subject.isEmpty {
-                    self.navigationItem.title = subject
+                    self.displayTitle = subject
+                    self.updateTitleView()
                 }
-                self.applySnapshot()
-                self.updateSideBarVisibility()
-                self.placeholder.isHidden = !self.posts.isEmpty
-                if self.posts.isEmpty {
-                    self.placeholder.state = .empty(icon: "doc.text", title: "暂无内容", message: "这个主题还没有可显示的楼层")
+                // 落到下一轮 runloop 再评估两端自动加载:既避免在当前 loadTask 里取消自己,
+                // 也照顾到「首屏/下一页内容不足一屏、不会产生滚动事件」的情况
+                DispatchQueue.main.async { [weak self] in
+                    self?.resumeAutoLoad()
                 }
+                // 历史与回复数落库不占用 loadTask:后续自动加载会取消 loadTask,别把这两次写入一起取消
                 if !self.didRecordHistory {
                     self.didRecordHistory = true
-                    await HistoryService.add(threadId: self.threadId, title: result.thread?.subject ?? self.threadTitle)
+                    let historyTitle = result.thread?.subject ?? self.threadTitle
+                    let historyThreadId = self.threadId
+                    Task.detached(priority: .utility) {
+                        await HistoryService.add(threadId: historyThreadId, title: historyTitle)
+                    }
                 }
                 // 记录本次浏览时的回复总数,供版块列表计算「+N 新回复」
                 if let replies = result.thread?.replies, let count = Int(replies), count > 0 {
-                    await DbThreadService.save(threadId: self.threadId, replyCount: count)
-                }
-                // 阅读进度恢复:定位到锚点楼层
-                if let anchorPid, let index = self.posts.firstIndex(where: { $0.pid == anchorPid }), replace {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.collectionView.scrollToItem(at: IndexPath(item: 0, section: index), at: .top, animated: false)
+                    let replyThreadId = self.threadId
+                    Task.detached(priority: .utility) {
+                        await DbThreadService.save(threadId: replyThreadId, replyCount: count)
                     }
                 }
             } catch {
@@ -482,15 +503,22 @@ final class PostListViewController: UIViewController {
                    let target = offline.pages.first(where: { $0.page == page }) {
                     let summary = PostsResult.ThreadSummary(tid: String(self.threadId), subject: offline.subject, replies: "0", author: "", authorId: 0, maxposition: nil)
                     let assembled = target.posts.map { PostAssembler.assemble($0, threadAuthor: summary.author) }
+                    let filtered = self.filterPosts(assembled)
+                    let parsed = await self.parseBlocks(posts: filtered)
+                    guard !Task.isCancelled else { return }
                     self.forumId = nil
-                    self.posts = self.filterPosts(assembled)
-                    let parsed = await self.parseBlocks(posts: self.posts)
+                    self.posts = filtered
                     self.blocksByPid = parsed.blocks
-                    self.galleryImages = self.collectImages()
+                    self.galleryImages = parsed.images
+                    self.window = PostFeedWindow(singlePage: page)
+                    self.pageByPid = Dictionary(uniqueKeysWithValues: filtered.map { ($0.pid, page) })
                     self.currentPage = page
                     self.pageCount = offline.pages.count
+                    self.footerError = nil
+                    self.previousError = nil
                     self.isLoading = false
                     self.applySnapshot()
+                    self.updateSideBarVisibility()
                     self.placeholder.isHidden = true
                     Toast.show("离线备份内容(第 \(page) 页)", in: self.view)
                     return
@@ -498,16 +526,23 @@ final class PostListViewController: UIViewController {
                 self.isLoading = false
                 // WAF 验证码拦截:弹 WebView 人工校验,通过后自动重载本页
                 if error.isCaptchaRequired {
-                    self.presentCaptcha { [weak self] in self?.loadPage(page, anchorPid: anchorPid, replace: replace) }
+                    self.presentCaptcha { [weak self] in
+                        self?.loadPage(page, anchorPid: anchorPid, mode: mode, landing: landing)
+                    }
                     return
                 }
                 let message = error.singleLineMessage
                 if self.posts.isEmpty {
                     self.renderError(error, page: page)
                 } else {
-                    // 目标页加载失败但仍保留着上一页内容(典型:胶囊跳页回第一页时服务端 503)。
+                    // 目标页加载失败但仍保留着已有内容(典型:胶囊跳页回第一页时服务端 503,或连续滚动翻页失败)。
                     // 必须收起整页 loading,否则会一直停在「正在加载帖子」——既看不到内容也没有报错。
-                    self.footerError = message
+                    // 失败标记按方向记录:向上失败不阻塞向下追加,反之亦然;再次滚动到边界不会自动重试,点按钮可重试。
+                    if mode == .prepend {
+                        self.previousError = message
+                    } else {
+                        self.footerError = message
+                    }
                     self.applySnapshot()
                     self.placeholder.isHidden = true
                     // 接口报错:Toast 提示错误消息(已显示内容保留)
@@ -517,14 +552,289 @@ final class PostListViewController: UIViewController {
         }
     }
 
-    private func loadNextPage() {
-        guard !isLoading, currentPage > 0, currentPage < pageCount else { return }
-        loadPage(currentPage + 1, replace: false)
+    /// 把一页结果并入列表、刷新快照并完成定位。
+    /// - Returns: false 表示任务已取消,调用方不应再改状态
+    @discardableResult
+    private func mergeLoadedPage(
+        _ result: PostsResult,
+        page: Int,
+        anchorPid: Int?,
+        mode: PageLoadMode,
+        landing: PageLanding
+    ) async -> Bool {
+        let filtered = filterPosts(result.posts)
+        let incoming: [Post]
+        switch mode {
+        case .replace:
+            incoming = filtered
+        case .append, .prepend:
+            // 翻页边界 API 可能重复返回相邻页末楼/首楼,先剔除列表中已有的楼层再解析
+            incoming = filtered.uniqued(by: \.pid, excluding: posts)
+        }
+        let (parsedBlocks, pageImages) = await parseBlocks(posts: incoming)
+        guard !Task.isCancelled else { return false }
+
+        // 前插前先记住用户正在看的楼层,新内容插到上方后把它放回屏幕原位
+        // 只有滚动触发的自动前插才需要锁定原视口;点「上一页」是明确要跳到目标页末条
+        let anchor = (mode == .prepend && landing == .keepPosition) ? captureViewportAnchor() : nil
+
+        if let fid = result.forumId { forumId = fid }
+        pageCount = max(result.pageCount, 1)
+        switch mode {
+        case .replace:
+            posts = incoming
+            blocksByPid = parsedBlocks
+            galleryImages = pageImages
+            currentVote = result.vote
+            window = PostFeedWindow(singlePage: page)
+            pageByPid = Dictionary(uniqueKeysWithValues: incoming.map { ($0.pid, page) })
+            currentPage = page
+        case .append:
+            posts.append(contentsOf: incoming)
+            for (pid, blocks) in parsedBlocks { blocksByPid[pid] = blocks }
+            galleryImages += pageImages
+            for post in incoming { pageByPid[post.pid] = page }
+            window?.append(page)
+            if currentPage == 0 { currentPage = page }
+        case .prepend:
+            posts.insert(contentsOf: incoming, at: 0)
+            for (pid, blocks) in parsedBlocks { blocksByPid[pid] = blocks }
+            galleryImages.insert(contentsOf: pageImages, at: 0)
+            for post in incoming { pageByPid[post.pid] = page }
+            window?.prepend(page)
+            if currentPage == 0 { currentPage = page }
+        }
+        footerError = nil
+        previousError = nil
+        applySnapshot()
+        updateSideBarVisibility()
+        placeholder.isHidden = !posts.isEmpty
+        if posts.isEmpty {
+            placeholder.state = .empty(icon: "doc.text", title: "暂无内容", message: "这个主题还没有可显示的楼层")
+        }
+
+        // 程序定位滚动期间暂停「按可见区域同步页码」与自动加载,定位结束后统一同步一次
+        withoutPageSync {
+            collectionView.layoutIfNeeded()
+            switch mode {
+            case .replace:
+                if let anchorPid, let index = posts.firstIndex(where: { $0.pid == anchorPid }) {
+                    // 阅读进度恢复:定位到锚点楼层
+                    DispatchQueue.main.async { [weak self] in
+                        self?.collectionView.scrollToItem(at: IndexPath(item: 0, section: index), at: .top, animated: false)
+                    }
+                } else if landing == .top {
+                    scrollToTop()
+                }
+            case .append:
+                if landing == .top { scrollToPageTop(page) }
+            case .prepend:
+                if let anchor {
+                    // 自动向上加载:新页插在列表上方,锁定原视口位置,让用户无感继续向上滚
+                    restoreViewportAnchor(anchor)
+                } else if landing == .bottom {
+                    scrollToPageBottom(page)
+                }
+            }
+        }
+        syncCurrentPageAfterProgrammaticScroll()
+        return true
     }
 
+    // MARK: - 连续翻页与定位
+
+    /// 程序定位滚动期间挂起滚动回调里的页码同步与自动加载,避免中途经过的页被误判为当前页
+    private func withoutPageSync(_ body: () -> Void) {
+        isAdjustingScroll = true
+        defer { isAdjustingScroll = false }
+        body()
+    }
+
+    /// 当前页 = 视口内最上方可见楼层所在页
+    private func syncCurrentPageWithVisiblePosts() {
+        guard currentPage > 0, !posts.isEmpty, !isAdjustingScroll else { return }
+        guard let topSection = collectionView.indexPathsForVisibleItems.map(\.section).min(),
+              posts.indices.contains(topSection),
+              let page = pageByPid[posts[topSection].pid],
+              page != currentPage else { return }
+        currentPage = page
+        updateTitleView()
+    }
+
+    /// 程序定位滚动(上一页/下一页/跳页)之后同步页码:先让布局消化新的 contentOffset,
+    /// 否则 indexPathsForVisibleItems 还是滚动前的旧可见项,页码会慢一拍
+    private func syncCurrentPageAfterProgrammaticScroll() {
+        collectionView.layoutIfNeeded()
+        syncCurrentPageWithVisiblePosts()
+    }
+
+    /// 加载收尾后重新评估两端:内容不足一屏或视口已贴近边界时继续自动加载
+    private func resumeAutoLoad() {
+        guard !isLoading, !isAdjustingScroll else { return }
+        loadPreviousPageIfNeeded()
+        loadNextPageIfNeeded()
+    }
+
+    /// 视口接近窗口顶部且上方还有页时,自动前插上一页(锚定原视口,用户可无感继续向上滚)
+    private func loadPreviousPageIfNeeded() {
+        guard !isLoading, !isAdjustingScroll, currentPage > 0,
+              let window, let previous = window.previousPageToLoad else { return }
+        let distanceToTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+        if previousError != nil {
+            // 上次失败后不再自动重试;只有用户继续上滑、真正顶到列表顶部时才重试一次
+            guard distanceToTop <= 0 else { return }
+            previousError = nil
+        } else {
+            guard distanceToTop <= Self.previousPagePreloadDistance else { return }
+        }
+        loadPage(previous, mode: .prepend)
+    }
+
+    /// 视口接近窗口底部(或内容不足以填满视口)且下方还有页时,自动追加下一页
+    private func loadNextPageIfNeeded() {
+        guard !isLoading, !isAdjustingScroll, currentPage > 0,
+              let window, let next = window.nextPageToLoad(pageCount: pageCount) else { return }
+        let visibleBottom = collectionView.contentOffset.y + collectionView.bounds.height
+        let contentBottom = collectionView.contentSize.height + collectionView.adjustedContentInset.bottom
+        let distanceToBottom = contentBottom - visibleBottom
+        if footerError != nil {
+            // 同上:失败后只在用户真正滑到底时重试,避免反复请求
+            guard distanceToBottom <= 0 else { return }
+            footerError = nil
+        } else {
+            guard distanceToBottom <= Self.nextPagePreloadDistance else { return }
+        }
+        loadPage(next, mode: .append)
+    }
+
+    /// 记住视口内最上方可见楼层及其距视口顶部的位置
+    private func captureViewportAnchor() -> ViewportAnchor? {
+        guard let topSection = collectionView.indexPathsForVisibleItems.map(\.section).min(),
+              posts.indices.contains(topSection),
+              let attrs = collectionView.layoutAttributesForItem(at: IndexPath(item: 0, section: topSection))
+        else { return nil }
+        return ViewportAnchor(pid: posts[topSection].pid, offsetFromTop: attrs.frame.minY - collectionView.contentOffset.y)
+    }
+
+    /// 前插内容后把锚点楼层放回视口原位。
+    /// 自尺寸 cell 的高度要跨几轮布局才稳定(文本/图片测量),所以这里同步校正一次,
+    /// 再在随后的几轮 runloop 里继续校正,直到锚点相对视口的位置与记录值一致。
+    private func restoreViewportAnchor(_ anchor: ViewportAnchor, attemptsLeft: Int = 4) {
+        guard let section = posts.firstIndex(where: { $0.pid == anchor.pid }) else { return }
+        let indexPath = IndexPath(item: 0, section: section)
+        collectionView.layoutIfNeeded()
+        guard let attrs = collectionView.layoutAttributesForItem(at: indexPath) else {
+            // 极端情况下拿不到 layout attributes:退化为把锚点楼层置顶,至少不让阅读位置错乱
+            collectionView.scrollToItem(at: indexPath, at: .top, animated: false)
+            return
+        }
+        let target = attrs.frame.minY - anchor.offsetFromTop
+        let delta = target - collectionView.contentOffset.y
+        guard abs(delta) > 0.5 else { return }
+        collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: target), animated: false)
+        guard attemptsLeft > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // 用户已经接手滚动就不要再回拉,否则会和他抢滚动
+            guard !self.isDraggingOrDecelerating else { return }
+            self.restoreViewportAnchor(anchor, attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// 用户正在拖动或惯性滚动
+    private var isDraggingOrDecelerating: Bool {
+        collectionView.isDragging || collectionView.isDecelerating
+    }
+
+    /// 窗口内（含已加载的多页）第一个属于指定页的 section
+    private func firstSection(ofPage page: Int) -> Int? {
+        posts.firstIndex { pageByPid[$0.pid] == page }
+    }
+
+    /// 窗口内最后一个属于指定页的 section
+    private func lastSection(ofPage page: Int) -> Int? {
+        posts.lastIndex { pageByPid[$0.pid] == page }
+    }
+
+    private func scrollToTop() {
+        let top = CGPoint(x: collectionView.contentOffset.x, y: -collectionView.adjustedContentInset.top)
+        collectionView.setContentOffset(top, animated: false)
+    }
+
+    /// 把指定页第一条楼层滚到视口顶部
+    private func scrollToPageTop(_ page: Int) {
+        guard let section = firstSection(ofPage: page) else { return }
+        collectionView.scrollToItem(at: IndexPath(item: 0, section: section), at: .top, animated: false)
+    }
+
+    /// 把指定页最后一条楼层滚到视口底部(向上阅读时从该页末条开始)
+    private func scrollToPageBottom(_ page: Int) {
+        guard let section = lastSection(ofPage: page) else { return }
+        collectionView.scrollToItem(at: IndexPath(item: lastItemIndex(inSection: section), section: section), at: .bottom, animated: false)
+    }
+
+    /// 与 applySnapshot 的条目构成保持一致:返回该楼层 section 内最后一项的下标
+    private func lastItemIndex(inSection section: Int) -> Int {
+        guard posts.indices.contains(section) else { return 0 }
+        let post = posts[section]
+        if post.hideFlag == 1 { return 0 }
+        var count = 1 // 楼层头
+        if post.isFirst, currentVote != nil { count += 1 }
+        count += (blocksByPid[post.pid] ?? []).count
+        return max(count - 1, 0)
+    }
+
+    /// 上一页:定位到目标页最后一条(贴视口底部);目标页尚未加载时先向上前插再定位
+    private func goToPreviousPage() {
+        guard let target = PostPagerState(currentPage: currentPage, pageCount: pageCount).previousTarget,
+              let window else { return }
+        if window.contains(target) {
+            // 目标页已加载:直接滚到该页末条;若该页楼层全被过滤,则停到窗口内更早一页的末条
+            let fallback = stride(from: target, through: window.firstPage, by: -1).first { lastSection(ofPage: $0) != nil }
+            if let page = fallback {
+                withoutPageSync { scrollToPageBottom(page) }
+                syncCurrentPageAfterProgrammaticScroll()
+            } else if let previous = window.previousPageToLoad {
+                loadPage(previous, mode: .prepend, landing: .bottom)
+            }
+            return
+        }
+        // 窗口只覆盖连续页且当前页在窗口内,所以窗口外的上一页必然是紧邻窗口顶部的一页
+        if target == window.firstPage - 1 {
+            loadPage(target, mode: .prepend, landing: .bottom)
+        }
+    }
+
+    /// 下一页:定位到目标页第一条(贴视口顶部);目标页尚未加载时先向下追加再定位
+    private func goToNextPage() {
+        guard let target = PostPagerState(currentPage: currentPage, pageCount: pageCount).nextTarget,
+              let window else { return }
+        if window.contains(target) {
+            let fallback = (target...window.lastPage).first { firstSection(ofPage: $0) != nil }
+            if let page = fallback {
+                withoutPageSync { scrollToPageTop(page) }
+                syncCurrentPageAfterProgrammaticScroll()
+            } else if let next = window.nextPageToLoad(pageCount: pageCount) {
+                loadPage(next, mode: .append, landing: .top)
+            }
+            return
+        }
+        if target == window.lastPage + 1 {
+            loadPage(target, mode: .append, landing: .top)
+        }
+    }
+
+    /// 跳页(滚轮选择):目标页已加载则直接滚到该页首条;未加载则重建为该页并从页首开始
     private func jumpToPage(_ page: Int) {
-        guard page >= 1, page <= pageCount, page != currentPage else { return }
-        loadPage(page, replace: true)
+        guard page >= 1, page <= pageCount, let window else { return }
+        if window.contains(page) {
+            if let sectionPage = (page...window.lastPage).first(where: { firstSection(ofPage: $0) != nil }) {
+                withoutPageSync { scrollToPageTop(sectionPage) }
+                syncCurrentPageAfterProgrammaticScroll()
+            }
+            return
+        }
+        loadPage(page, mode: .replace, landing: .top)
     }
 
     /// 黑名单/屏蔽词过滤(模型组装层,对齐 S1-Next Posts.filterPostList)
@@ -552,15 +862,6 @@ final class PostListViewController: UIViewController {
             output.append(post)
         }
         return output
-    }
-
-    private func collectImages() -> [PostImage] {
-        posts.flatMap { post in
-            (blocksByPid[post.pid] ?? []).compactMap { block -> PostImage? in
-                if case let .image(image) = block { return image }
-                return nil
-            }
-        }
     }
 
     private func parseBlocks(posts: [Post]) async -> (blocks: [Int: [PostBlock]], images: [PostImage]) {
@@ -626,7 +927,7 @@ final class PostListViewController: UIViewController {
     }
 
     private func updateTitleView() {
-        title = "\(threadTitle)(\(currentPage)/\(pageCount))"
+        title = "\(displayTitle)(\(currentPage)/\(pageCount))"
         navigationItem.rightBarButtonItem?.menu = makeMenu()
         refreshPagerBar()
     }
@@ -644,7 +945,7 @@ final class PostListViewController: UIViewController {
             title: "帖子加载失败",
             message: error.singleLineMessage,
             retry: { [weak self] in
-                self?.loadPage(PostPagerState.normalizedPage(page), replace: true)
+                self?.loadPage(PostPagerState.normalizedPage(page), mode: .replace, landing: .top)
             }
         )
     }
@@ -668,7 +969,7 @@ final class PostListViewController: UIViewController {
             do {
                 try await DiscuzAPI.shared.votePoll(tid: self.threadId, optionIds: optionIds)
                 Toast.show("投票成功", in: self.view ?? UIView())
-                self.loadPage(self.currentPage, replace: true)
+                self.loadPage(self.currentPage, mode: .replace)
             } catch {
                 Toast.show(error.singleLineMessage, in: self.view ?? UIView())
             }
@@ -750,9 +1051,8 @@ final class PostListViewController: UIViewController {
     }
 
     private func reloadWithFilter(name: String?) {
-        let base = threadTitle
-        navigationItem.title = filterAuthorId != nil ? "\(name ?? "只看该用户")的楼层" : base
-        loadPage(1, replace: true)
+        navigationItem.title = filterAuthorId != nil ? "\(name ?? "只看该用户")的楼层" : displayTitle
+        loadPage(1, mode: .replace, landing: .top)
     }
 
     // MARK: - 收藏
@@ -794,15 +1094,25 @@ final class PostListViewController: UIViewController {
 
 extension PostListViewController: UICollectionViewDelegate {
 
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isAdjustingScroll else { return }
+        syncCurrentPageWithVisiblePosts()
+        // 向上连续阅读:接近窗口顶部时前插上一页
+        loadPreviousPageIfNeeded()
+        // 向下连续阅读:接近窗口底部时追加下一页(willDisplay 之外再兜一层,内容不足一屏时也生效)
+        loadNextPageIfNeeded()
+    }
+
     func collectionView(
         _ collectionView: UICollectionView,
         willDisplay cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
-        // 滚动到最后一节时加载下一页
-        if indexPath.section >= posts.count - 2, !isLoading, currentPage > 0, currentPage < pageCount, footerError == nil {
-            loadNextPage()
-        }
+        // 滚动到窗口末尾附近时提前追加下一页
+        guard !isLoading, footerError == nil, currentPage > 0,
+              indexPath.section >= posts.count - 2,
+              let window, let next = window.nextPageToLoad(pageCount: pageCount) else { return }
+        loadPage(next, mode: .append)
     }
 
     func collectionView(
