@@ -9,13 +9,13 @@ import SnapKit
 @MainActor
 final class CaptchaViewController: UIViewController {
 
-    /// 验证通过(目标 URL 正常渲染)后的回调
-    var onSuccess: (() -> Void)?
+    /// 本轮验证的最终结果:true = 验证通过(cookie 已同步),false = 用户放弃
+    var onFinish: ((Bool) -> Void)?
 
     private var webView: WKWebView!
     /// 被拦截的原始请求地址
     private let targetURL: URL
-    /// 首次正常渲染即完成,避免后续导航再次触发
+    /// 本轮只收尾一次,避免成功回调与关闭回调重复触发
     private var didFinish = false
 
     init(url: URL) {
@@ -31,6 +31,10 @@ final class CaptchaViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = Theme.contentBackground
         navigationItem.title = "人机验证"
+        // 随时可退出:验证是被动触发的,用户不滑也必须能回去继续看别的内容
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
+            self?.reportAndDismiss(success: false)
+        })
 
         let configuration = WKWebViewConfiguration()
         // 与 WebLoginViewController 一致:cookie 落在默认池,persistent 且可读回
@@ -45,8 +49,13 @@ final class CaptchaViewController: UIViewController {
         webView.load(URLRequest(url: targetURL))
     }
 
-    /// 挑战页消失:把 WKWebView cookie 池中的论坛 cookie 同步到 HTTPCookieStorage,
-    /// 之后 URLSession 请求即携带放行凭证。acw_tc 为 HttpOnly,getAllCookies 可读。
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        // 下滑关闭同样按「放弃验证」收尾,否则入口会以为这一轮还在进行,之后不再弹新的
+        navigationController?.presentationController?.delegate = self
+    }
+
+    /// 验证通过:同步 cookie 后关闭并回报成功
     private func syncCookiesIfNeeded() {
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             Task { @MainActor in
@@ -59,12 +68,23 @@ final class CaptchaViewController: UIViewController {
                     synced += 1
                 }
                 NetworkLog.net.info("WAF 验证通过:同步 \(synced, privacy: .public) 条论坛 cookie")
-                self.didFinish = true
                 Toast.show("验证通过", in: self.view)
-                self.onSuccess?()
-                self.dismiss(animated: true)
+                self.reportAndDismiss(success: true)
             }
         }
+    }
+
+    /// 收尾一次并关闭本页。
+    /// 成功回调放在关闭动画之后:排队中的重试可能立刻又撞上 WAF 重新弹页,
+    /// 那时上一次 present 必须已经结束,否则会出现「present 正在进行中」的叠层。
+    private func reportAndDismiss(success: Bool) {
+        guard !didFinish else { return }
+        didFinish = true
+        let callback = onFinish
+        onFinish = nil
+        // 验证页包在导航控制器里,由最外层 presenter 负责关闭
+        let dismissing: UIViewController = navigationController ?? self
+        dismissing.dismiss(animated: true) { callback?(success) }
     }
 }
 
@@ -77,7 +97,7 @@ extension CaptchaViewController: WKNavigationDelegate {
             "document.documentElement.outerHTML.indexOf('aliyunCaptcha') < 0 && document.documentElement.outerHTML.indexOf('waf_nc') < 0"
         ) { [weak self] passed, _ in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.didFinish else { return }
                 if (passed as? Bool) == true {
                     self.syncCookiesIfNeeded()
                 }
@@ -88,5 +108,17 @@ extension CaptchaViewController: WKNavigationDelegate {
     /// 外链(验证脚本加载的 alicdn 等)不由本页处理;默认全部放行
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         decisionHandler(.allow)
+    }
+}
+
+extension CaptchaViewController: UIAdaptivePresentationControllerDelegate {
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        // 已经在关闭流程里(成功或点关闭)就不重复回报
+        guard !didFinish else { return }
+        didFinish = true
+        let callback = onFinish
+        onFinish = nil
+        callback?(false)
     }
 }
